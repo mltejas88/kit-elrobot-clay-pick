@@ -1,0 +1,472 @@
+diff --git a/software/ai/smolvla_py/scripts/run_policy.py b/software/ai/smolvla_py/scripts/run_policy.py
+index cc8bd6a..ad9e498 100644
+--- a/software/ai/smolvla_py/scripts/run_policy.py
++++ b/software/ai/smolvla_py/scripts/run_policy.py
+@@ -58,6 +58,27 @@ from smolvla.stats import load_stats  # noqa: E402
+ QUEUE_ID = "inference/normvla"
+ ST3215_TARGET_POS_REGISTER = 0x2A
+ IMAGE_KEYS = ("observation.images.cam0", "observation.images.cam1")
++SWAP_CAMERAS = False  # set by --swap-cameras: Station listed the cameras in the other order
++EXEC_STEPS = 1     # --exec-steps
++BLEND = 0          # --blend
++SPEED = 1.0        # --speed
++PLAN = {"steps": None, "idx": 0, "last_chunk": None}   # current plan being executed (goal_norm per tick)
++
++
++def smooth_plan(chunk, old, idx, speed=1.0, blend=0):
++    """New predicted chunk (T, n) -> plan to execute: resampled to play `speed` x faster, and the first `blend`
++    steps cross-faded from the not-yet-executed part of the old plan (removes the jump at plan switches).
++    Same function as ~/KIT/isaac_elrobot/collector_core.py (tested in simulation)."""
++    if speed != 1.0:
++        t = np.arange(0, len(chunk) - 1, speed)
++        chunk = np.stack([np.interp(t, np.arange(len(chunk)), chunk[:, j]) for j in range(chunk.shape[1])], 1)
++    if blend > 0 and old is not None:
++        tail = old[idx:idx + blend]
++        chunk = chunk.copy()
++        for i in range(min(len(tail), len(chunk))):
++            w = (i + 1) / (len(tail) + 1)
++            chunk[i] = (1 - w) * tail[i] + w * chunk[i]
++    return chunk
+ 
+ 
+ def parse_args() -> argparse.Namespace:
+@@ -80,6 +101,27 @@ def parse_args() -> argparse.Namespace:
+                         "from the current position on any joint. 0 to disable.")
+     p.add_argument("--auto", action="store_true",
+                    help="Run continuously — predict + send each tick, no SPACE. Ctrl-C to stop.")
++    p.add_argument("--swap-cameras", action="store_true",
++                   help="Station lists the cameras in the other order than in training "
++                        "(cam0 must be the wrist camera): swap them before the model sees them.")
++    p.add_argument("--exec-steps", type=int, default=1,
++                   help="Execute this many steps of each predicted chunk (one per fresh frame, 10 Hz) before "
++                        "predicting again. 1 = re-plan every tick (old behaviour; made the arm wander in "
++                        "simulation tests). See ~/KIT/isaac_elrobot/out/exec_sweep for the tested values.")
++    p.add_argument("--blend", type=int, default=0,
++                   help="Cross-fade this many steps from the old plan into each new one (smooths the jump at "
++                        "plan switches). Needs --exec-steps > 1 to matter; 5 is a good start.")
++    p.add_argument("--speed", type=float, default=1.0,
++                   help="Play predicted plans this much faster (1.2 = 20%% faster). Limited to 0.5-1.5.")
++    p.add_argument("--interp-hz", type=float, default=0.0,
++                   help="Smooth mode (auto only): send goals at this rate (e.g. 50), linearly interpolated between "
++                        "the 10 Hz plan steps, so the servos never reach a goal and stop (A). The next chunk is "
++                        "predicted in the background while the current one runs, so there is no pause at plan "
++                        "switches (B). 0 = old behaviour.")
++    p.add_argument("--switch-fade", type=float, default=0.0,
++                   help="Smooth mode: cross-fade this many seconds from the old plan into a new one (e.g. 0.2). 0 = off.")
++    p.add_argument("--no-send", action="store_true",
++                   help="Smooth mode: predict and print, but send nothing to the motors (dry run).")
+     p.add_argument("--max-ticks", type=int, default=0,
+                    help="Stop after N ticks in --auto mode. 0 = unlimited.")
+     return p.parse_args()
+@@ -123,7 +165,9 @@ def frame_to_batch(
+ ) -> tuple[dict, list[tuple[int, int]]]:
+     """Return (batch, per-joint (range_min, range_max))."""
+     joints = frame.get_joints() or []
+-    images = frame.get_images() or []
++    images = list(frame.get_images() or [])
++    if SWAP_CAMERAS:
++        images = images[::-1]
+     if len(images) < len(image_keys):
+         raise RuntimeError(f"Frame has {len(images)} images but policy expects {len(image_keys)}")
+ 
+@@ -185,9 +229,15 @@ def predict_commands(
+     batch["observation.language.tokens"] = tokens
+     batch["observation.language.attention_mask"] = mask
+ 
+-    pred_norm = policy.predict_action_chunk(batch)[0]        # (chunk_size, 6)
++    # same bf16 autocast as training: without it the VLM (bf16) and the cached keys (fp32) clash
++    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
++                        enabled=device.type == "cuda" and torch.cuda.is_bf16_supported()):
++        pred_norm = policy.predict_action_chunk(batch)[0]    # (chunk_size, n_joints)
++    pred_norm = pred_norm.float()
+     pred_goal = unnormalize_action(pred_norm, stats)          # in [0, 1]-ish
+-    next_goal = pred_goal[0].cpu().clamp(0.0, 1.0).numpy()    # (6,)
++    chunk = pred_goal.cpu().clamp(0.0, 1.0).numpy()           # (chunk_size, n_joints)
++    PLAN["last_chunk"] = chunk
++    next_goal = chunk[0]
+ 
+     raws: list[int] = []
+     for g_norm, (rmin, rmax) in zip(next_goal, ranges):
+@@ -229,18 +279,33 @@ async def run_one_tick(
+     t_start = time.perf_counter()
+     frame, frame_id = await fetch_fresh_frame(client, last_id, args.timeout)
+     t_fetched = time.perf_counter()
+-    cmd, pred_norm, pred_raw, ranges = predict_commands(
+-        frame, policy, stats, args.task, args.bus_serial, motor_ids, device
+-    )
++    simple = EXEC_STEPS == 1 and BLEND == 0 and SPEED == 1.0       # old behaviour, unchanged
++    if simple:
++        cmd, pred_norm, pred_raw, ranges = predict_commands(
++            frame, policy, stats, args.task, args.bus_serial, motor_ids, device
++        )
++        header = f"tick {tick}"
++    else:
++        new = PLAN["steps"] is None or PLAN["idx"] >= EXEC_STEPS
++        if new:           # predict, then speed-up + cross-fade from the remaining old plan
++            predict_commands(frame, policy, stats, args.task, args.bus_serial, motor_ids, device)
++            PLAN["steps"] = smooth_plan(PLAN["last_chunk"], PLAN["steps"], PLAN["idx"], SPEED, BLEND)
++            PLAN["idx"] = 0
++        pred_norm = PLAN["steps"][PLAN["idx"]]; PLAN["idx"] += 1
++        ranges = [(int(j.get_range_min()), int(j.get_range_max())) for j in (frame.get_joints() or [])]
++        pred_raw = np.asarray([max(a, min(b, int(round(a + float(g) * (b - a))))) for g, (a, b) in zip(pred_norm, ranges)], dtype=np.int64)
++        cmd = build_sync_write_command(args.bus_serial, motor_ids, [int(x) for x in pred_raw])
++        header = f"tick {tick} ({'new plan' if new else 'plan step'} {PLAN['idx']}/{EXEC_STEPS})"
+     t_predicted = time.perf_counter()
+     max_delta = print_preview(
+-        motor_ids, frame, pred_norm, pred_raw, ranges, header=f"tick {tick}"
++        motor_ids, frame, pred_norm, pred_raw, ranges, header=header
+     )
+ 
+     fetch_ms = (t_fetched - t_start) * 1000
+     predict_ms = (t_predicted - t_fetched) * 1000
+ 
+     if args.max_delta_ticks and max_delta > args.max_delta_ticks:
++        PLAN["steps"] = None      # do not keep executing a plan that was rejected
+         print(f"  aborted: max|Δ|={max_delta} > {args.max_delta_ticks} ticks  "
+               f"(fetch {fetch_ms:.0f}ms, predict {predict_ms:.0f}ms)\n")
+     else:
+@@ -252,6 +317,108 @@ async def run_one_tick(
+     return frame_id
+ 
+ 
++INTERP_DT = 0.1   # plan steps are 10 Hz, like the training frames
++
++
++@torch.no_grad()
++def predict_chunk(frame, policy, stats, task, device):
++    """Frame -> (chunk (T, n) goal_norm in [0, 1], per-joint ranges, present raw positions). No side effects."""
++    batch, ranges = frame_to_batch(frame, stats, IMAGE_KEYS, device)
++    tokens, mask = policy.tokenize_task(task, device=device)
++    batch["observation.language.tokens"] = tokens
++    batch["observation.language.attention_mask"] = mask
++    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
++                        enabled=device.type == "cuda" and torch.cuda.is_bf16_supported()):
++        pred = policy.predict_action_chunk(batch)[0]
++    chunk = unnormalize_action(pred.float(), stats).cpu().clamp(0.0, 1.0).numpy()
++    pos = np.asarray([int(j.get_position()) for j in (frame.get_joints() or [])], dtype=np.int64)
++    return chunk, ranges, pos
++
++
++def _to_raw(goal_norm, ranges) -> list[int]:
++    return [max(a, min(b, int(round(a + float(g) * (b - a))))) for g, (a, b) in zip(goal_norm, ranges)]
++
++
++async def smooth_loop(args, client, policy, stats, motor_ids, device) -> None:
++    """A: a sender task writes goals at --interp-hz, interpolated along the current plan's 10 Hz timeline.
++    B: a predictor task fetches a frame and predicts the next chunk early enough that it is ready when
++    --exec-steps steps of the current plan have run; inference runs in a worker thread, so sending never stops.
++    A new chunk is placed on the timeline at the time its frame was observed, so the steps that went stale
++    during inference are skipped automatically."""
++    st = {"plan": None, "t0": 0.0, "ranges": None, "old": None, "old_t0": 0.0, "t_switch": -1e9,
++          "last_raw": None, "sent": 0}
++    lat = [0.25]                     # running estimate: frame observed -> chunk ready (s)
++    stop = asyncio.Event()
++
++    def plan_at(plan, t0, t):
++        x = min(max((t - t0) / INTERP_DT, 0.0), len(plan) - 1)
++        i = int(x); f = x - i; j = min(i + 1, len(plan) - 1)
++        return (1.0 - f) * plan[i] + f * plan[j]
++
++    def goal_at(t):
++        g = plan_at(st["plan"], st["t0"], t)
++        if args.switch_fade > 0 and st["old"] is not None and t - st["t_switch"] < args.switch_fade:
++            w = (t - st["t_switch"]) / args.switch_fade
++            g = (1.0 - w) * plan_at(st["old"], st["old_t0"], t) + w * g
++        return g
++
++    async def sender():
++        period = 1.0 / args.interp_hz
++        nxt = time.perf_counter()
++        while not stop.is_set():
++            if st["plan"] is not None:
++                raw = _to_raw(goal_at(time.perf_counter()), st["ranges"])
++                if not args.no_send:
++                    await send_commands(client, [build_sync_write_command(args.bus_serial, motor_ids, raw)])
++                st["last_raw"] = raw; st["sent"] += 1
++            nxt += period
++            now = time.perf_counter()
++            if nxt < now - 0.5:        # fell far behind: do not burst-send to catch up
++                nxt = now
++            await asyncio.sleep(max(0.0, nxt - now))
++
++    async def predictor():
++        last_id = b""; n = 0
++        while not stop.is_set():
++            if args.max_ticks and n >= args.max_ticks:
++                print(f"reached --max-ticks={args.max_ticks} plans, stopping."); stop.set(); return
++            if st["plan"] is not None:  # B: start early so the new plan is ready when this one has run EXEC_STEPS
++                due = st["t0"] + EXEC_STEPS * INTERP_DT - lat[0]
++                await asyncio.sleep(max(0.0, due - time.perf_counter()))
++            frame, last_id = await fetch_fresh_frame(client, last_id, args.timeout)
++            t_obs = time.perf_counter()
++            chunk, ranges, pos = await asyncio.to_thread(predict_chunk, frame, policy, stats, args.task, device)
++            t_ready = time.perf_counter()
++            lat[0] = 0.7 * lat[0] + 0.3 * (t_ready - t_obs)
++            n += 1
++            k = min(int((t_ready - t_obs) / INTERP_DT), len(chunk) - 1)
++            ref = np.asarray(st["last_raw"] if st["last_raw"] is not None else pos)
++            md = int(np.max(np.abs(np.asarray(_to_raw(chunk[k], ranges)) - ref)))
++            if args.max_delta_ticks and md > args.max_delta_ticks:
++                print(f"[plan {n}] REJECTED: max|delta|={md} > {args.max_delta_ticks} ticks (keeps the old plan)")
++                continue
++            if st["plan"] is not None:
++                st.update(old=st["plan"], old_t0=st["t0"])
++            st.update(plan=chunk, t0=t_obs, ranges=ranges, t_switch=time.perf_counter())
++            print(f"[plan {n}] latency {1000 * (t_ready - t_obs):.0f} ms (starts at step {k}), "
++                  f"max|delta| {md} ticks, goals sent {st['sent']}"
++                  f"{'  (NOT sent: --no-send)' if args.no_send else ''}", flush=True)
++
++    print(f"\nsmooth: goals at {args.interp_hz:g} Hz, new plan every {EXEC_STEPS} steps "
++          f"({EXEC_STEPS * INTERP_DT:.1f} s), predicted in the background.  Ctrl-C to stop.\n")
++    tasks = [asyncio.create_task(sender()), asyncio.create_task(predictor())]
++    try:
++        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
++        for t in done:
++            t.result()
++    except (KeyboardInterrupt, asyncio.CancelledError):
++        print("\ninterrupted — stopping (the arm holds its last goal).")
++    finally:
++        stop.set()
++        for t in tasks:
++            t.cancel()
++
++
+ async def auto_loop(args, client, policy, stats, motor_ids, device) -> None:
+     print("\nauto: predict + send continuously.  Ctrl-C to stop.\n")
+     tick = 0
+@@ -297,7 +464,12 @@ async def interactive_loop(args, client, policy, stats, motor_ids, device) -> No
+ # ---------------------------------------------------------------------------
+ 
+ async def main_async() -> None:
++    global SWAP_CAMERAS, EXEC_STEPS, BLEND, SPEED
+     args = parse_args()
++    SWAP_CAMERAS = args.swap_cameras
++    EXEC_STEPS = max(1, args.exec_steps)
++    BLEND = max(0, args.blend)
++    SPEED = min(max(args.speed, 0.5), 1.5)
+     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+     logger = logging.getLogger("run_policy")
+     motor_ids = [int(x) for x in args.motor_ids.split(",")]
+@@ -321,10 +493,16 @@ async def main_async() -> None:
+     print(f"server:    {args.server}")
+     print(f"bus:       {args.bus_serial}")
+     print(f"motors:    {motor_ids}")
++    print(f"exec:      {EXEC_STEPS} step(s) per prediction, blend {BLEND}, speed x{SPEED}")
+     print(f"safety:    max_delta_ticks={args.max_delta_ticks}")
++    print(f"cameras:   {'SWAPPED (frame cam1 -> model cam0)' if SWAP_CAMERAS else 'as delivered by Station'}")
+ 
+     client = await new_station_client(args.server, logger)
+-    if args.auto:
++    if args.interp_hz > 0:
++        print(f"smooth:    goals at {args.interp_hz:g} Hz (interpolated), background prediction, "
++              f"switch fade {args.switch_fade:g} s{', DRY RUN (no motor commands)' if args.no_send else ''}")
++        await smooth_loop(args, client, policy, stats, motor_ids, device)
++    elif args.auto:
+         await auto_loop(args, client, policy, stats, motor_ids, device)
+     else:
+         await interactive_loop(args, client, policy, stats, motor_ids, device)
+diff --git a/software/ai/smolvla_py/scripts/train.py b/software/ai/smolvla_py/scripts/train.py
+index 84e1e0e..1bef576 100644
+--- a/software/ai/smolvla_py/scripts/train.py
++++ b/software/ai/smolvla_py/scripts/train.py
+@@ -5,31 +5,42 @@ Merges all parquets, computes stats over the full set, and fine-tunes
+ 
+ Run:
+     uv run python scripts/train.py --steps 5000 --batch-size 26
++
++Optional held-out validation (--val-episodes N or --val-episode-ids 3,11,20):
++those episodes are left out of training (and of the normalization stats) and
++evaluated every --val-every steps with FIXED noise, so values are comparable:
++  val_loss   flow-matching loss on the held-out episodes
++  val_err    mean |predicted - recorded| joint goal over the first
++             --val-action-steps actions of each chunk, in % of the joint range
++Logged to <output>/val_log.csv. A rising val_err while the train loss keeps
++falling = overfitting. It is a diagnostic only: success on the robot decides.
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
++import csv
+ import math
+ import time
+ from functools import partial
+ from pathlib import Path
+ 
++import numpy as np
+ import torch
+-from torch.utils.data import DataLoader
++from torch.utils.data import DataLoader, Subset
+ 
+ from smolvla import SmolVLAPolicy
+ from smolvla.dataset import PickAndPlaceDataset, collate_samples
+-from smolvla.normalize import normalize_action, normalize_state
+-from smolvla.stats import compute_stats, save_stats
++from smolvla.normalize import normalize_action, normalize_state, unnormalize_action
++from smolvla.stats import compute_stats, load_stats, save_stats
+ 
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+ DATASETS = ROOT.parent / "datasets"
+ CKPT_DIR = ROOT / "checkpoints"
+ IMAGE_KEYS = ("observation.images.cam0", "observation.images.cam1")
+-STATE_DIM = 6
+-ACTION_DIM = 6
++STATE_DIM = 8  # ElRobot: 7 joints + gripper (was 6 for SO-101)
++ACTION_DIM = 8  # ElRobot: 7 joints + gripper (was 6 for SO-101)
+ 
+ DEFAULT_PARQUETS = [DATASETS / "dataset.parquet"]
+ 
+@@ -59,10 +70,56 @@ def parse_args() -> argparse.Namespace:
+         help="Parquet files to merge.",
+     )
+     p.add_argument("--base-checkpoint", type=str, default="lerobot/smolvla_base")
++    p.add_argument("--stats-from", type=Path, default=None,
++                   help="Reuse this stats.safetensors (e.g. from the stage-1 run) instead of computing "
++                        "stats from --parquets. Use when fine-tuning a checkpoint on new data.")
+     p.add_argument("--output", type=Path, default=CKPT_DIR / "run")
++    p.add_argument("--val-episodes", type=int, default=0,
++                   help="Hold out this many episodes (picked at random with --seed) for validation.")
++    p.add_argument("--val-episode-ids", type=str, default="",
++                   help="Explicit held-out episode indices, e.g. '3,11,20' (overrides --val-episodes).")
++    p.add_argument("--val-every", type=int, default=0,
++                   help="Validate every N steps (default: same as --save-every).")
++    p.add_argument("--val-stride", type=int, default=3,
++                   help="Use every Nth held-out frame (speed).")
++    p.add_argument("--val-action-steps", type=int, default=10,
++                   help="How many predicted actions per chunk count in val_err (10 = 1 s at 10 Hz).")
+     return p.parse_args()
+ 
+ 
++@torch.no_grad()
++def evaluate(policy, loader, stats, device, use_bf16, action_steps: int, seed: int):
++    """Held-out loss + action error with fixed noise/time (same every call)."""
++    policy.eval()
++    cfg = policy.config
++    gen = torch.Generator()
++    loss_sum, loss_n = 0.0, 0
++    err_sum = torch.zeros(ACTION_DIM)
++    err_n = torch.zeros(ACTION_DIM)
++    for i, raw in enumerate(loader):
++        gen.manual_seed(seed * 1_000_003 + i)
++        target = raw["action"][:, :action_steps].clone()           # recorded goal_norm, (B, k, D)
++        valid = (~raw["action_is_pad"][:, :action_steps]).unsqueeze(-1).float()
++        batch = build_train_batch(raw, policy, stats, device)
++        bsize = batch["action"].shape[0]
++        shape = (bsize, cfg.chunk_size, cfg.max_action_dim)
++        noise = torch.randn(shape, generator=gen).to(device)
++        # same Beta(1.5, 1) as training, by inverse CDF so it can be seeded
++        t = (torch.rand(bsize, generator=gen) ** (1 / 1.5) * 0.999 + 0.001).to(device)
++        sample_noise = torch.randn(shape, generator=gen).to(device)
++        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
++            loss, _ = policy.forward(batch, noise=noise, time=t)
++            pred = policy.predict_action_chunk(batch, noise=sample_noise)
++        loss_sum += loss.item() * bsize
++        loss_n += bsize
++        pred = unnormalize_action(pred.float(), stats).cpu()[:, :action_steps]
++        err_sum += ((pred - target).abs() * valid).sum(dim=(0, 1))
++        err_n += valid.sum(dim=(0, 1)).expand(ACTION_DIM)
++    policy.train()
++    per_joint = err_sum / err_n.clamp(min=1) * 100.0   # goal_norm is 0..1 of the joint range -> %
++    return loss_sum / max(loss_n, 1), per_joint
++
++
+ def make_loader(ds, batch_size: int, shuffle: bool, num_workers: int) -> DataLoader:
+     return DataLoader(
+         ds,
+@@ -147,7 +204,34 @@ def main() -> None:
+     train_ds = PickAndPlaceDataset(args.parquets, image_keys=IMAGE_KEYS)
+     print(f"episodes: {train_ds.total_episodes}  frames: {len(train_ds)}")
+ 
+-    stats = compute_stats(train_ds._state, train_ds._action)
++    val_loader = None
++    n_ep = train_ds.total_episodes
++    if args.val_episode_ids:
++        val_eps = sorted({int(x) for x in args.val_episode_ids.split(",")})
++    elif args.val_episodes > 0:
++        val_eps = sorted(np.random.default_rng(args.seed).choice(n_ep, args.val_episodes, replace=False).tolist())
++    else:
++        val_eps = []
++    if val_eps:
++        bad = [e for e in val_eps if not 0 <= e < n_ep]
++        if bad or len(val_eps) >= n_ep:
++            raise SystemExit(f"bad validation episodes {val_eps} for {n_ep} episodes")
++        train_eps = [e for e in range(n_ep) if e not in val_eps]
++        train_ds = PickAndPlaceDataset(args.parquets, episode_indices=train_eps, image_keys=IMAGE_KEYS)
++        val_full = PickAndPlaceDataset(args.parquets, episode_indices=val_eps, image_keys=IMAGE_KEYS)
++        val_ds = Subset(val_full, range(0, len(val_full), max(args.val_stride, 1)))
++        val_loader = make_loader(val_ds, args.batch_size, shuffle=False, num_workers=args.num_workers)
++        args.val_every = args.val_every or args.save_every
++        (args.output / "val_episodes.txt").write_text(",".join(map(str, val_eps)) + "\n")
++        print(f"validation: episodes {val_eps} held out ({len(val_full)} frames, "
++              f"{len(val_ds)} used), every {args.val_every} steps")
++        print(f"training:   {len(train_eps)} episodes, {len(train_ds)} frames")
++
++    if args.stats_from is not None:
++        stats = load_stats(args.stats_from)
++        print(f"\nstats reused from {args.stats_from}")
++    else:
++        stats = compute_stats(train_ds._state, train_ds._action)
+     stats_path = args.output / "stats.safetensors"
+     save_stats(stats, stats_path)
+     print(f"\nstats saved → {stats_path}")
+@@ -197,6 +281,23 @@ def main() -> None:
+     t0 = time.time()
+     running_loss = 0.0
+     running_n = 0
++    last_train_loss = float("nan")
++    val_rows: list[tuple] = []
++
++    def run_val(at_step: int) -> None:
++        tv = time.time()
++        vloss, per_joint = evaluate(policy, val_loader, stats, device, use_bf16,
++                                    args.val_action_steps, args.seed)
++        verr = per_joint.mean().item()
++        val_rows.append((at_step, last_train_loss, vloss, verr, *per_joint.tolist()))
++        joints = " ".join(f"{v:.1f}" for v in per_joint.tolist())
++        print(f"  [val]   step {at_step:>6}  train_loss {last_train_loss:.4f}  val_loss {vloss:.4f}  "
++              f"val_err {verr:.2f}%  per joint [{joints}]  ({time.time() - tv:.0f}s)")
++        with (args.output / "val_log.csv").open("w", newline="") as fh:
++            w = csv.writer(fh)
++            w.writerow(["step", "train_loss", "val_loss", "val_err_pct"]
++                       + [f"err_j{i+1}_pct" for i in range(ACTION_DIM)])
++            w.writerows(val_rows)
+ 
+     while step < args.steps:
+         for raw_batch in train_loader:
+@@ -221,6 +322,7 @@ def main() -> None:
+                 lr = sched.get_last_lr()[0]
+                 print(f"step {step+1:>6}/{args.steps}  loss {avg:.4f}  lr {lr:.2e}  "
+                       f"({(step+1) / max(dt, 1e-9):.2f} step/s)")
++                last_train_loss = avg
+                 running_loss, running_n = 0.0, 0
+ 
+             if (step + 1) % args.save_every == 0:
+@@ -229,6 +331,9 @@ def main() -> None:
+                 (out / "stats.safetensors").write_bytes(stats_path.read_bytes())
+                 print(f"  [save]  {out}")
+ 
++            if val_loader is not None and (step + 1) % args.val_every == 0:
++                run_val(step + 1)
++
+             step += 1
+ 
+     final = args.output / "final"
+@@ -236,6 +341,17 @@ def main() -> None:
+     (final / "stats.safetensors").write_bytes(stats_path.read_bytes())
+     print(f"\ndone — final checkpoint at {final}")
+ 
++    if val_loader is not None:
++        if not val_rows or val_rows[-1][0] != step:
++            run_val(step)
++        best = min(val_rows, key=lambda r: r[3])
++        print(f"\nvalidation summary ({args.output / 'val_log.csv'}):")
++        print(f"  {'step':>6}  {'train_loss':>10}  {'val_loss':>8}  {'val_err%':>8}")
++        for r in val_rows:
++            mark = "  <- lowest val_err" if r is best else ""
++            print(f"  {r[0]:>6}  {r[1]:>10.4f}  {r[2]:>8.4f}  {r[3]:>8.2f}{mark}")
++        print("  (lowest val_err = a good checkpoint to try first on the robot; the robot decides)")
++
+ 
+ if __name__ == "__main__":
+     main()

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+*.parquet
+checkpoints/
+*.safetensors
+logs/
+calib.json
+*.log
+.DS_Store
