@@ -3,11 +3,13 @@
 A replacement jaw for the stock ElRobot gripper. The whole jaw (rack + carriage + finger) prints in **one piece**,
 slides onto the existing gripper base and is driven by the unchanged motor 8, gear and rack. No screws.
 
-| KY-024 sensor jaw | Variants |
+| Printed jaws mounted on the gripper | Stock ElRobot jaw (left) vs. printed jaw (right) |
 |---|---|
-| ![](images/render_jaw_ky024.png) | ![](images/render_jaw_pla.png) |
+| ![](images/printed_jaws_mounted_top.jpg) | ![](images/stock_vs_printed_jaw.jpg) |
 
-<!-- TODO: photos of the printed parts: images/printed_*.jpg -->
+| Side view on the arm (wrist camera below) | KY-024 sensor jaw (CAD render) |
+|---|---|
+| ![](images/printed_jaw_side_wrist_camera.jpg) | ![](images/render_jaw_ky024.png) |
 
 ## Design
 - **Material: PLA.** PLA is about 100× stiffer than TPU, so this is **not a soft gripper**. The finger uses a
@@ -35,7 +37,7 @@ material. The files were renamed here to avoid confusion:
 | `stl/print_ky024_lid.stl` | `PRINT_ky024v_lid.stl` | sliding lid 42.9 × 17.4 × 1.2 mm with wire hole |
 | `step/*_assembled.step` | `*_global.step` | the parts in their assembled position (for FreeCAD / Fusion / Onshape) |
 | `cad/elgrip_pla.py`, `cad/elgrip_pla_ky024v.py` | | parametric source (CadQuery) |
-| `cad/render_*.py` | | render scripts for the images |
+| `cad/render_*.py` | | render scripts for the CAD images |
 
 ## Printing
 - PLA, 0.2 mm layers. **The finger profile lies flat on the bed** so the flexures bend within the layers

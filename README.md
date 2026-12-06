@@ -1,9 +1,8 @@
 # kit-elrobot-clay-pick
 
-**Teaching an ElRobot arm to pick up a clay ball and place it on a box with a vision-language-action model (SmolVLA), built at the KIT hackathon.**
+**Teaching an ElRobot arm to pick up a clay ball and place it on a box with a vision-language-action model (SmolVLA), built by Team SAT at a robotics hackathon.**
 
-<!-- TODO: hero photo of the robot setup: docs/images/setup.jpg -->
-![Scene camera during one recorded episode](docs/images/episode_scene_camera.jpg)
+![ElRobot follower arm with the 3D-printed PLA jaws, the black box and the clay balls](docs/images/robot_with_printed_gripper.jpg)
 
 > Task given to the robot: *"pick up the clay undeformed and place it on the black box"*
 
@@ -44,11 +43,11 @@
   The face is a thin **Fin Ray-style flexure** profile with teeth, plus a closed pocket that holds a complete **KY-024 linear Hall sensor** board, with the sensor at the fingertip. Details: [`hardware/gripper/`](hardware/gripper/).
   > PLA is rigid: this is **not a soft gripper**. A TPU version was designed but not built; the thin flexures only give a little compliance.
 
-| KY-024 sensor jaw (CAD render) | PLA jaw variants (CAD render) |
+| Printed jaws mounted on the gripper | Stock ElRobot jaw (left) vs. our printed jaw (right) |
 |---|---|
-| ![](hardware/gripper/images/render_jaw_ky024.png) | ![](hardware/gripper/images/render_jaw_pla.png) |
+| ![](hardware/gripper/images/printed_jaws_mounted_top.jpg) | ![](hardware/gripper/images/stock_vs_printed_jaw.jpg) |
 
-<!-- TODO: photos of the printed jaws: hardware/gripper/images/printed_*.jpg -->
+![KY-024 sensor jaw: CAD render](hardware/gripper/images/render_jaw_ky024.png)
 
 ### Hall-sensor force gripping (implemented, not connected in the final runs)
 A KY-024 Hall sensor on a Raspberry Pi Pico measures how hard the jaws press. [`sensor/grip_daemon.py`](sensor/grip_daemon.py) uses it to control the gripper motor by **force**:
@@ -63,6 +62,8 @@ close slowly until contact → ramp to a small target force → hold → react t
 - **57 clean single-ball episodes** (≈15,900 frames at 10 Hz, ≈4.4 min): 1 ball on the table → one pick → placed on the box. The box position and angle and the ball position vary.
 - Every episode was checked automatically (grasps, idle gaps) **and by eye** on contact sheets; failed or mixed episodes (2 balls, extra objects, hand in view) were removed.
 - 8 joints (normalised 0–1 within each joint's calibrated range) + 2 camera images per frame.
+
+![Scene camera during one recorded episode](docs/images/episode_scene_camera.jpg)
 
 ![Scene and wrist camera](docs/images/camera_views_scene_wrist.jpg)
 
@@ -102,8 +103,7 @@ Details and next steps: [docs/results.md](docs/results.md).
 
 ## Team
 
-<!-- TODO: team member names -->
-KIT hackathon, December 2026.
+**Team SAT**, December 2026.
 
 ## Credits and licences
 
