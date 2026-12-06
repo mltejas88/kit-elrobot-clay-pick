@@ -2,7 +2,7 @@
 
 **Teaching an ElRobot arm to pick up a clay ball and place it on a box with a vision-language-action model (SmolVLA), built by Team SAT at a robotics hackathon.**
 
-## ![Youtube Video](https://youtu.be/m3rLYcw-57k)
+## [Youtube Video](https://youtu.be/m3rLYcw-57k)
 
 ![ElRobot follower arm with the 3D-printed PLA jaws, the black box and the clay balls](docs/images/robot_with_printed_gripper.jpg)
 
