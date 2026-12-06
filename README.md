@@ -103,7 +103,12 @@ Details and next steps: [docs/results.md](docs/results.md).
 
 ## Team
 
-**Team SAT**, December 2026.
+**Team SAT**, December 2026
+
+- Tejas Mysore Lakshmikanth
+- Shreekar Kulkarni
+- Shreyas Attigodu Shivashankar
+- Akanksh Sukumara
 
 ## Credits and licences
 
